@@ -50,7 +50,6 @@ if(DAV1_WITH_VULKAN)
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_vec4_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/project_tokens_common.glsl"
-                "${INFERBRIDGE_MODEL_SHADER_DIR}/conv_transpose_nonoverlap_common.glsl"
             VERBATIM
         )
         add_custom_command(
