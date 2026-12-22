@@ -47,7 +47,6 @@ if(DAV1_WITH_VULKAN)
             DEPENDS
                 "${SOURCE}" ${INFERBRIDGE_MODEL_SHADER_DEPENDENCIES}
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/indexing.h"
-                "${INFERBRIDGE_MODEL_SHADER_DIR}/conv2d_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_vec4_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/project_tokens_common.glsl"
@@ -60,32 +59,20 @@ if(DAV1_WITH_VULKAN)
                 "-DINPUT=${SPIRV}"
                 "-DOUTPUT=${HEADER}"
                 "-DVARIABLE=dav1_${NAME}_spv"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
-            DEPENDS "${SPIRV}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                -P "${INFERBRIDGE_EMBED_SCRIPT}"
+            DEPENDS "${SPIRV}" "${INFERBRIDGE_EMBED_SCRIPT}"
             VERBATIM
         )
         set(DAV1_SHADER_HEADERS ${DAV1_SHADER_HEADERS} "${HEADER}" PARENT_SCOPE)
     endfunction()
 
-    dav1_compile_shader(elementwise)
     dav1_compile_shader(linear)
     dav1_compile_shader(linear16)
-    dav1_compile_shader(linear_half)
-    dav1_compile_shader(linear16_half)
     dav1_compile_shader(linear_vec4)
-    dav1_compile_shader(linear_vec4_half)
-    dav1_compile_shader(linear_vec4_half_input)
-    dav1_compile_shader(linear_vec4_half_output_gelu)
     dav1_compile_shader(linear_vec4_residual)
     dav1_compile_shader(linear_vec8)
-    dav1_compile_shader(linear_vec8_half)
-    dav1_compile_shader(linear_vec8_half_input)
-    dav1_compile_shader(linear_vec8_half_output_gelu)
     dav1_compile_shader(linear_vec8_residual)
     dav1_compile_shader(linear_vec16)
-    dav1_compile_shader(linear_vec16_half)
-    dav1_compile_shader(linear_vec16_half_input)
-    dav1_compile_shader(linear_vec16_half_output_gelu)
     dav1_compile_shader(linear_vec16_residual)
     dav1_compile_shader(gelu)
     dav1_compile_shader(layer_norm)
@@ -94,23 +81,8 @@ if(DAV1_WITH_VULKAN)
     dav1_compile_shader(position_bicubic)
     dav1_compile_shader(add_position)
     dav1_compile_shader(add)
-    dav1_compile_shader(bmm)
-    dav1_compile_shader(bmm_score_half)
-    dav1_compile_shader(bmm_value_half)
-    dav1_compile_shader(softmax_lastdim)
-    dav1_compile_shader(softmax_lastdim_half)
     dav1_compile_shader(project_tokens)
     dav1_compile_shader(project_tokens_half)
-    dav1_compile_shader(conv2d)
-    dav1_compile_shader(conv2d_pointwise_gemm)
-    dav1_compile_shader(conv2d8)
-    dav1_compile_shader(conv2d_half)
-    dav1_compile_shader(conv2d8_half)
-    dav1_compile_shader(conv2d_tiled)
-    dav1_compile_shader(conv2d_tiled16x8)
-    dav1_compile_shader(conv2d_tiled_stride2)
-    dav1_compile_shader(conv_transpose_nonoverlap)
-    dav1_compile_shader(conv_transpose_nonoverlap_half)
     dav1_compile_shader(bilinear_align_false)
     dav1_compile_shader(bilinear_align_false_image)
     dav1_compile_shader(bilinear_align_true)
@@ -120,13 +92,15 @@ if(DAV1_WITH_VULKAN)
     dav1_compile_shader(relu)
     dav1_compile_shader(preprocess_rgba)
     dav1_compile_shader(preprocess_texture)
-    foreach(SHARED_SHADER quantize_rows_int8 linear_int8_tiled)
-        inferbridge_compile_native_support_shader(
-            NAME "${SHARED_SHADER}" PREFIX dav1
-            GENERATED_DIR "${DAV1_GENERATED_DIR}"
-            EMBED_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
-            OUT_VAR DAV1_SHADER_HEADERS)
-    endforeach()
+    inferbridge_compile_convolution_shaders(
+        PREFIX dav1 GENERATED_DIR "${DAV1_GENERATED_DIR}"
+        OUT_VAR DAV1_SHADER_HEADERS)
+    inferbridge_compile_linear_shaders(
+        PREFIX dav1 GENERATED_DIR "${DAV1_GENERATED_DIR}"
+        OUT_VAR DAV1_SHADER_HEADERS)
+    inferbridge_compile_attention_shaders(
+        PREFIX dav1 GENERATED_DIR "${DAV1_GENERATED_DIR}"
+        OUT_VAR DAV1_SHADER_HEADERS)
 endif()
 
 add_library(depth_anything_v1 SHARED
@@ -198,7 +172,7 @@ install(TARGETS depth_anything_v1
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
 )
 install(FILES include/depth_anything_v1.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
-install(FILES include/inferbridge_harness.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(FILES "${INFERBRIDGE_HARNESS_HEADER}" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 
 if(DAV1_BUILD_TOOLS)
     add_executable(dav1_run tools/dav1_run.c)

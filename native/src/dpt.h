@@ -32,20 +32,20 @@ public:
     FeatureMap forward(EncoderOutput&& encoded);
 
 private:
-    void select_convolution_block(
-        std::uint32_t patch_width,
-        std::uint32_t patch_height);
+    void select_convolution_precision();
     const VulkanBuffer& selected_weight(const std::string& name) const;
 
     FeatureMap conv(
-        FeatureMap&& input,
+        const FeatureMap& input,
         const std::string& weight,
         const std::string& bias,
         std::uint32_t output_channels,
         std::uint32_t kernel,
         std::uint32_t stride,
         std::uint32_t padding,
-        bool has_bias);
+        bool has_bias,
+        std::uint32_t activation = 0,
+        const VulkanBuffer* residual = nullptr);
     FeatureMap residual_unit(
         FeatureMap&& input,
         const std::string& prefix);
@@ -63,11 +63,8 @@ private:
     std::uint32_t features_ = 0;
     std::uint32_t project_channels_[4]{};
     VulkanBuffer zero_bias_;
-    bool convolution_block_selected_ = false;
-    bool convolution_block8_ = false;
+    bool convolution_precision_selected_ = false;
     bool convolution_half_weight_ = false;
-    std::uint32_t convolution_tiled_variant_ = 0;
-    bool convolution_stride2_tiled_ = false;
 };
 
 }  // namespace dav1

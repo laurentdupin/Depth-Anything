@@ -71,6 +71,12 @@ DinoEncoder::DinoEncoder(
 }
 
 void DinoEncoder::select_linear_tile(std::uint32_t rows) {
+    if (weights_.select_fp16(false)) {
+        linear_half_weight_ = true;
+        weights_.retain_transformer_precision(true);
+        linear_tile_selected_ = true;
+        return;
+    }
     const VkDeviceSize work_bytes =
         std::uint64_t(rows) * embedding_ * 4 * sizeof(float);
     VulkanBuffer left = context_.create_device_buffer(work_bytes);
@@ -155,13 +161,10 @@ void DinoEncoder::select_linear_tile(std::uint32_t rows) {
         std::uint32_t vector_tile;
         std::array<double, 3> samples{};
     };
-    std::array<Candidate, 6> candidates{{
+    std::array<Candidate, 3> candidates{{
         {true, false, true, 4, {}},
         {true, false, true, 8, {}},
         {true, false, true, 16, {}},
-        {true, true, true, 4, {}},
-        {true, true, true, 8, {}},
-        {true, true, true, 16, {}},
     }};
     for (Candidate& candidate : candidates) {
         run(
@@ -235,76 +238,6 @@ void DinoEncoder::select_linear_tile(std::uint32_t rows) {
     linear_tile_selected_ = true;
 }
 
-void DinoEncoder::select_packed_half_mlp(std::uint32_t rows) {
-    packed_half_mlp_ = false;
-    if (weights_.uses_int8_weights() || !linear_half_weight_ ||
-        !linear_vectorized_ ||
-        (linear_vector_tile_ != 4 && linear_vector_tile_ != 8 &&
-         linear_vector_tile_ != 16)) {
-        return;
-    }
-    const VkDeviceSize input_bytes =
-        std::uint64_t(rows) * embedding_ * sizeof(float);
-    const VkDeviceSize hidden_elements =
-        std::uint64_t(rows) * embedding_ * 4;
-    VulkanBuffer input = context_.create_device_buffer(input_bytes);
-    VulkanBuffer output = context_.create_device_buffer(input_bytes);
-    VulkanBuffer full_hidden = context_.create_device_buffer(
-        hidden_elements * sizeof(float));
-    VulkanBuffer half_hidden = context_.create_device_buffer(
-        ((hidden_elements + 1) / 2) * sizeof(std::uint32_t));
-    const auto run = [&](bool packed) {
-        const auto start = std::chrono::steady_clock::now();
-        context_.batch([&] {
-            if (packed) {
-                operators_.linear_half_output_gelu(
-                    half_hidden, input,
-                    linear_weight(block_name(0, ".mlp.fc1.weight")),
-                    buffer(weights_, block_name(0, ".mlp.fc1.bias")),
-                    rows, embedding_, embedding_ * 4,
-                    linear_vector_tile_);
-                operators_.linear_half_input(
-                    output, half_hidden,
-                    linear_weight(block_name(0, ".mlp.fc2.weight")),
-                    buffer(weights_, block_name(0, ".mlp.fc2.bias")),
-                    rows, embedding_ * 4, embedding_,
-                    linear_vector_tile_);
-            } else {
-                operators_.linear(
-                    full_hidden, input,
-                    linear_weight(block_name(0, ".mlp.fc1.weight")),
-                    buffer(weights_, block_name(0, ".mlp.fc1.bias")),
-                    rows, embedding_, embedding_ * 4, true,
-                    linear_block16_, true, true, linear_vector_tile_);
-                operators_.linear(
-                    output, full_hidden,
-                    linear_weight(block_name(0, ".mlp.fc2.weight")),
-                    buffer(weights_, block_name(0, ".mlp.fc2.bias")),
-                    rows, embedding_ * 4, embedding_, false,
-                    linear_block16_, true, true, linear_vector_tile_);
-            }
-        });
-        return std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - start).count();
-    };
-    run(false);
-    run(true);
-    std::array<double, 3> full_samples{};
-    std::array<double, 3> packed_samples{};
-    for (std::size_t sample = 0; sample < full_samples.size(); ++sample) {
-        if ((sample & 1u) == 0) {
-            full_samples[sample] = run(false);
-            packed_samples[sample] = run(true);
-        } else {
-            packed_samples[sample] = run(true);
-            full_samples[sample] = run(false);
-        }
-    }
-    std::sort(full_samples.begin(), full_samples.end());
-    std::sort(packed_samples.begin(), packed_samples.end());
-    packed_half_mlp_ = packed_samples[1] < full_samples[1] * 0.995;
-}
-
 const VulkanBuffer& DinoEncoder::linear_weight(
     const std::string& name) const {
     const GpuTensor& tensor = weights_.tensor(name);
@@ -351,85 +284,7 @@ void DinoEncoder::prepare(
         } else {
             select_linear_tile((width / 14) * (height / 14) + 1);
         }
-        select_packed_half_mlp((width / 14) * (height / 14) + 1);
     }
-}
-
-bool DinoEncoder::select_half_attention(
-    const VulkanBuffer& current,
-    VulkanBuffer& normalized,
-    VulkanBuffer& qkv,
-    VulkanBuffer& attention,
-    std::uint32_t tokens) {
-    context_.batch([&] {
-        operators_.layer_norm(
-            normalized,
-            current,
-            buffer(weights_, block_name(0, ".norm1.weight")),
-            buffer(weights_, block_name(0, ".norm1.bias")),
-            tokens,
-            embedding_,
-            1.0e-6f);
-        operators_.linear(
-            qkv,
-            normalized,
-            linear_weight(block_name(0, ".attn.qkv.weight")),
-            buffer(weights_, block_name(0, ".attn.qkv.bias")),
-            tokens,
-            embedding_,
-            embedding_ * 3,
-            false,
-            linear_block16_,
-            linear_half_weight_,
-            linear_vectorized_,
-            linear_vector_tile_);
-    });
-
-    VulkanBuffer fp32_scratch = context_.create_device_buffer(
-        std::uint64_t(heads_) * tokens * tokens * sizeof(float));
-    VulkanBuffer half_scratch = context_.create_device_buffer(
-        std::uint64_t(heads_) * tokens *
-        ((std::uint64_t(tokens) + 1) / 2) *
-        sizeof(std::uint32_t));
-    const std::uint32_t repetitions =
-        tokens < 256 ? 8 : (tokens < 768 ? 4 : 2);
-    const auto run = [&](bool half_scores) {
-        VulkanBuffer& scratch =
-            half_scores ? half_scratch : fp32_scratch;
-        const auto start = std::chrono::steady_clock::now();
-        context_.batch([&] {
-            for (std::uint32_t repetition = 0;
-                 repetition < repetitions;
-                 ++repetition) {
-                operators_.attention_head64(
-                    attention,
-                    qkv,
-                    tokens,
-                    heads_,
-                    &scratch,
-                    half_scores);
-            }
-        });
-        return std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - start).count();
-    };
-    run(false);
-    run(true);
-    std::array<double, 3> fp32_samples{};
-    std::array<double, 3> half_samples{};
-    for (std::size_t sample = 0; sample < fp32_samples.size(); ++sample) {
-        if ((sample & 1u) == 0) {
-            fp32_samples[sample] = run(false);
-            half_samples[sample] = run(true);
-        } else {
-            half_samples[sample] = run(true);
-            fp32_samples[sample] = run(false);
-        }
-    }
-    std::sort(fp32_samples.begin(), fp32_samples.end());
-    std::sort(half_samples.begin(), half_samples.end());
-    return half_samples[half_samples.size() / 2] <
-        fp32_samples[fp32_samples.size() / 2] * 0.99;
 }
 
 EncoderOutput DinoEncoder::forward(
@@ -448,7 +303,6 @@ EncoderOutput DinoEncoder::forward(
     const std::uint64_t token_elements =
         std::uint64_t(tokens) * embedding_;
     const VkDeviceSize token_bytes = token_elements * sizeof(float);
-    const bool packed_half_mlp = packed_half_mlp_;
     const bool fused_residual = linear_vectorized_;
 
     VulkanBuffer current = context_.create_device_buffer(token_bytes);
@@ -459,7 +313,7 @@ EncoderOutput DinoEncoder::forward(
     VulkanBuffer qkv =
         context_.create_device_buffer(token_bytes * 3);
     VulkanBuffer hidden = context_.create_device_buffer(
-        packed_half_mlp ? token_bytes * 2 : token_bytes * 4);
+        token_bytes * 4);
     context_.batch([&] {
         operators_.prepare_tokens(
             current,
@@ -472,15 +326,6 @@ EncoderOutput DinoEncoder::forward(
             height,
             embedding_);
     });
-    const bool half_attention = weights_.uses_int8_weights()
-        ? true : weights_.select_fp16(false);
-    const VkDeviceSize attention_score_bytes = half_attention
-        ? std::uint64_t(heads_) * tokens *
-            ((std::uint64_t(tokens) + 1) / 2) *
-            sizeof(std::uint32_t)
-        : std::uint64_t(heads_) * tokens * tokens * sizeof(float);
-    VulkanBuffer attention_scores =
-        context_.create_device_buffer(attention_score_bytes);
 
     EncoderOutput result;
     result.features.reserve(4);
@@ -518,9 +363,7 @@ EncoderOutput DinoEncoder::forward(
                 attention,
                 qkv,
                 tokens,
-                heads_,
-                &attention_scores,
-                half_attention);
+                heads_);
             if (!linear_half_weight_ && fused_residual) {
                 operators_.linear_residual_wide(
                     next, attention,
@@ -553,20 +396,11 @@ EncoderOutput DinoEncoder::forward(
                 tokens,
                 embedding_,
                 1.0e-6f);
-            if (packed_half_mlp) {
-                operators_.linear_half_output_gelu(
-                    hidden, normalized,
-                    linear_weight(block_name(block, ".mlp.fc1.weight")),
-                    buffer(weights_, block_name(block, ".mlp.fc1.bias")),
-                    tokens, embedding_, embedding_ * 4,
-                    linear_vector_tile_);
-            } else {
-                linear(
-                    hidden, normalized,
-                    block_name(block, ".mlp.fc1.weight"),
-                    block_name(block, ".mlp.fc1.bias"),
-                    tokens, embedding_, embedding_ * 4, true);
-            }
+            linear(
+                hidden, normalized,
+                block_name(block, ".mlp.fc1.weight"),
+                block_name(block, ".mlp.fc1.bias"),
+                tokens, embedding_, embedding_ * 4, true);
             if (!linear_half_weight_ && fused_residual) {
                 operators_.linear_residual_wide(
                     next, hidden,
@@ -577,20 +411,11 @@ EncoderOutput DinoEncoder::forward(
                     tokens, embedding_ * 4, embedding_,
                     linear_vector_tile_);
             } else {
-                if (packed_half_mlp) {
-                    operators_.linear_half_input(
-                        query, hidden,
-                        linear_weight(block_name(block, ".mlp.fc2.weight")),
-                        buffer(weights_, block_name(block, ".mlp.fc2.bias")),
-                        tokens, embedding_ * 4, embedding_,
-                        linear_vector_tile_);
-                } else {
-                    linear(
-                        query, hidden,
-                        block_name(block, ".mlp.fc2.weight"),
-                        block_name(block, ".mlp.fc2.bias"),
-                        tokens, embedding_ * 4, embedding_);
-                }
+                linear(
+                    query, hidden,
+                    block_name(block, ".mlp.fc2.weight"),
+                    block_name(block, ".mlp.fc2.bias"),
+                    tokens, embedding_ * 4, embedding_);
                 operators_.add_scaled(
                     next,
                     current,

@@ -1,6 +1,9 @@
 #include "operators.h"
 #include "inferbridge/native_harness_precision.h"
 
+#include <inferbridge/vulkan/operators/convolution_shaders.h>
+#include <inferbridge/vulkan/operators/attention_shaders.h>
+#include <inferbridge/vulkan/operators/linear_shaders.h>
 #include "add_scaled_spv.h"
 #include "add_spv.h"
 #include "add_position_spv.h"
@@ -10,55 +13,29 @@
 #include "bilinear_align_true_image_spv.h"
 #include "normalize_relative_spv.h"
 #include "reduce_minmax_spv.h"
-#include "bmm_spv.h"
-#include "bmm_score_half_spv.h"
-#include "bmm_value_half_spv.h"
-#include "conv2d_spv.h"
-#include "conv2d_pointwise_gemm_spv.h"
-#include "conv2d8_spv.h"
-#include "conv2d_half_spv.h"
-#include "conv2d8_half_spv.h"
-#include "conv2d_tiled_spv.h"
-#include "conv2d_tiled16x8_spv.h"
-#include "conv2d_tiled_stride2_spv.h"
-#include "conv_transpose_nonoverlap_spv.h"
-#include "conv_transpose_nonoverlap_half_spv.h"
 #include "gelu_spv.h"
 #include "layer_norm_spv.h"
 #include "linear_spv.h"
 #include "linear16_spv.h"
-#include "linear_half_spv.h"
-#include "linear16_half_spv.h"
 #include "linear_vec4_spv.h"
-#include "linear_vec4_half_spv.h"
-#include "linear_vec4_half_input_spv.h"
-#include "linear_vec4_half_output_gelu_spv.h"
 #include "linear_vec4_residual_spv.h"
 #include "linear_vec8_spv.h"
-#include "linear_vec8_half_spv.h"
-#include "linear_vec8_half_input_spv.h"
-#include "linear_vec8_half_output_gelu_spv.h"
 #include "linear_vec8_residual_spv.h"
 #include "linear_vec16_spv.h"
-#include "linear_vec16_half_spv.h"
-#include "linear_vec16_half_input_spv.h"
-#include "linear_vec16_half_output_gelu_spv.h"
 #include "linear_vec16_residual_spv.h"
-#include "linear_int8_tiled_spv.h"
-#include "quantize_rows_int8_spv.h"
 #include "prepare_tokens_spv.h"
 #include "position_bicubic_spv.h"
 #include "project_tokens_spv.h"
 #include "project_tokens_half_spv.h"
 #include "relu_spv.h"
-#include "softmax_lastdim_spv.h"
-#include "softmax_lastdim_half_spv.h"
 
 #include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace dav1 {
+#include <inferbridge/vulkan/operators/patch_embedding.h>
+#include <inferbridge/vulkan/operators/reduce_range.h>
 namespace {
 
 std::uint32_t divide_up(std::uint32_t value, std::uint32_t divisor) {
@@ -93,25 +70,16 @@ void require_half_elements(
 
 VulkanOperators::VulkanOperators(VulkanContext& context)
     : context_(context),
+      convolution_(context, INFERBRIDGE_CONVOLUTION_SHADERS(dav1)),
+      linear_kernels_(context, INFERBRIDGE_LINEAR_SHADERS(dav1)),
+      attention_kernels_(context, INFERBRIDGE_ATTENTION_SHADERS(dav1)),
       linear_(context.create_pipeline(
           dav1_linear_spv, dav1_linear_spv_size, 4, 12)),
       linear16_(context.create_pipeline(
           dav1_linear16_spv, dav1_linear16_spv_size, 4, 12)),
-      linear_half_(context.create_pipeline(
-          dav1_linear_half_spv, dav1_linear_half_spv_size, 4, 12)),
-      linear16_half_(context.create_pipeline(
-          dav1_linear16_half_spv,
-          dav1_linear16_half_spv_size,
-          4,
-          12)),
       linear_vec4_(context.create_pipeline(
           dav1_linear_vec4_spv,
           dav1_linear_vec4_spv_size,
-          4,
-          12)),
-      linear_vec4_half_(context.create_pipeline(
-          dav1_linear_vec4_half_spv,
-          dav1_linear_vec4_half_spv_size,
           4,
           12)),
       linear_vec8_(context.create_pipeline(
@@ -119,23 +87,6 @@ VulkanOperators::VulkanOperators(VulkanContext& context)
           dav1_linear_vec8_spv_size,
           4,
           12)),
-      linear_vec8_half_(context.create_pipeline(
-          dav1_linear_vec8_half_spv,
-          dav1_linear_vec8_half_spv_size,
-          4,
-          12)),
-      linear_vec8_half_input_(context.create_pipeline(
-          dav1_linear_vec8_half_input_spv,
-          dav1_linear_vec8_half_input_spv_size, 4, 12)),
-      linear_vec8_half_output_gelu_(context.create_pipeline(
-          dav1_linear_vec8_half_output_gelu_spv,
-          dav1_linear_vec8_half_output_gelu_spv_size, 4, 12)),
-      linear_vec4_half_input_(context.create_pipeline(
-          dav1_linear_vec4_half_input_spv,
-          dav1_linear_vec4_half_input_spv_size, 4, 12)),
-      linear_vec4_half_output_gelu_(context.create_pipeline(
-          dav1_linear_vec4_half_output_gelu_spv,
-          dav1_linear_vec4_half_output_gelu_spv_size, 4, 12)),
       linear_vec4_residual_(context.create_pipeline(
           dav1_linear_vec4_residual_spv,
           dav1_linear_vec4_residual_spv_size, 6, 12)),
@@ -149,84 +100,22 @@ VulkanOperators::VulkanOperators(VulkanContext& context)
           dav1_linear_vec16_spv_size,
           4,
           12)),
-      linear_vec16_half_(context.create_pipeline(
-          dav1_linear_vec16_half_spv,
-          dav1_linear_vec16_half_spv_size,
-          4,
-          12)),
       linear_vec16_residual_(context.create_pipeline(
           dav1_linear_vec16_residual_spv,
           dav1_linear_vec16_residual_spv_size,
           6,
           12)),
-      linear_vec16_half_input_(context.create_pipeline(
-          dav1_linear_vec16_half_input_spv,
-          dav1_linear_vec16_half_input_spv_size, 4, 12)),
-      linear_vec16_half_output_gelu_(context.create_pipeline(
-          dav1_linear_vec16_half_output_gelu_spv,
-          dav1_linear_vec16_half_output_gelu_spv_size, 4, 12)),
-      quantize_rows_int8_(context.supports_packed_int8_dot() &&
-              inferbridge::native::requested_precision() ==
-                  inferbridge::native::Precision::int8
-          ? context.create_pipeline(
-              dav1_quantize_rows_int8_spv,
-              dav1_quantize_rows_int8_spv_size,
-              {
-                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-              },
-              {
-                  VK_ACCESS_SHADER_READ_BIT,
-                  VK_ACCESS_SHADER_WRITE_BIT,
-                  VK_ACCESS_SHADER_WRITE_BIT,
-              },
-              4)
-          : VulkanPipeline{}),
-      linear_int8_tiled_(context.supports_packed_int8_dot() &&
-              inferbridge::native::requested_precision() ==
-                  inferbridge::native::Precision::int8
-          ? context.create_pipeline(
-              dav1_linear_int8_tiled_spv,
-              dav1_linear_int8_tiled_spv_size, 6, 28)
-          : VulkanPipeline{}),
       gelu_(context.create_pipeline(
           dav1_gelu_spv, dav1_gelu_spv_size, 2, 4)),
       layer_norm_(context.create_pipeline(
           dav1_layer_norm_spv, dav1_layer_norm_spv_size, 4, 12)),
       add_scaled_(context.create_pipeline(
           dav1_add_scaled_spv, dav1_add_scaled_spv_size, 4, 8)),
-      bmm_(context.create_pipeline(
-          dav1_bmm_spv, dav1_bmm_spv_size, 3, 36)),
-      bmm_score_half_(context.create_pipeline(
-          dav1_bmm_score_half_spv,
-          dav1_bmm_score_half_spv_size,
-          2,
-          8)),
-      bmm_value_half_(context.create_pipeline(
-          dav1_bmm_value_half_spv,
-          dav1_bmm_value_half_spv_size,
-          3,
-          8)),
-      softmax_lastdim_(context.create_pipeline(
-          dav1_softmax_lastdim_spv,
-          dav1_softmax_lastdim_spv_size,
-          2,
-          8)),
-      softmax_lastdim_half_(context.create_pipeline(
-          dav1_softmax_lastdim_half_spv,
-          dav1_softmax_lastdim_half_spv_size,
-          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-          {
-              VK_ACCESS_SHADER_READ_BIT |
-              VK_ACCESS_SHADER_WRITE_BIT,
-          },
-          8)),
       prepare_tokens_(context.create_pipeline(
           dav1_prepare_tokens_spv,
           dav1_prepare_tokens_spv_size,
-          5,
-          20)),
+          2,
+          sizeof(PatchRowsParameters))),
       position_bicubic_(context.create_pipeline(
           dav1_position_bicubic_spv,
           dav1_position_bicubic_spv_size,
@@ -242,7 +131,7 @@ VulkanOperators::VulkanOperators(VulkanContext& context)
           dav1_add_position_spv,
           dav1_add_position_spv_size,
           4,
-          16)),
+          20)),
       add_(context.create_pipeline(
           dav1_add_spv, dav1_add_spv_size, 3, 4)),
       project_tokens_(context.create_pipeline(
@@ -255,45 +144,6 @@ VulkanOperators::VulkanOperators(VulkanContext& context)
           dav1_project_tokens_half_spv_size,
           4,
           16)),
-      conv2d_(context.create_pipeline(
-          dav1_conv2d_spv, dav1_conv2d_spv_size, 4, 40)),
-      conv2d_pointwise_gemm_(context.create_pipeline(
-          dav1_conv2d_pointwise_gemm_spv,
-          dav1_conv2d_pointwise_gemm_spv_size, 4, 40)),
-      conv2d8_(context.create_pipeline(
-          dav1_conv2d8_spv, dav1_conv2d8_spv_size, 4, 40)),
-      conv2d_half_(context.create_pipeline(
-          dav1_conv2d_half_spv, dav1_conv2d_half_spv_size, 4, 40)),
-      conv2d8_half_(context.create_pipeline(
-          dav1_conv2d8_half_spv,
-          dav1_conv2d8_half_spv_size,
-          4,
-          40)),
-      conv2d_tiled_(context.create_pipeline(
-          dav1_conv2d_tiled_spv,
-          dav1_conv2d_tiled_spv_size,
-          4,
-          40)),
-      conv2d_tiled16x8_(context.create_pipeline(
-          dav1_conv2d_tiled16x8_spv,
-          dav1_conv2d_tiled16x8_spv_size,
-          4,
-          40)),
-      conv2d_tiled_stride2_(context.create_pipeline(
-          dav1_conv2d_tiled_stride2_spv,
-          dav1_conv2d_tiled_stride2_spv_size,
-          4,
-          40)),
-      conv_transpose_nonoverlap_(context.create_pipeline(
-          dav1_conv_transpose_nonoverlap_spv,
-          dav1_conv_transpose_nonoverlap_spv_size,
-          4,
-          20)),
-      conv_transpose_nonoverlap_half_(context.create_pipeline(
-          dav1_conv_transpose_nonoverlap_half_spv,
-          dav1_conv_transpose_nonoverlap_half_spv_size,
-          4,
-          20)),
       bilinear_align_false_(context.create_pipeline(
           dav1_bilinear_align_false_spv,
           dav1_bilinear_align_false_spv_size,
@@ -323,8 +173,7 @@ VulkanOperators::VulkanOperators(VulkanContext& context)
       reduce_minmax_(context.create_pipeline(
           dav1_reduce_minmax_spv, dav1_reduce_minmax_spv_size,
           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-          {VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT}, 4)),
+           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, sizeof(ReduceRangeParameters))),
       normalize_relative_(context.create_pipeline(
           dav1_normalize_relative_spv,
           dav1_normalize_relative_spv_size, 2, 4)),
@@ -332,39 +181,15 @@ VulkanOperators::VulkanOperators(VulkanContext& context)
           dav1_relu_spv, dav1_relu_spv_size, 2, 4)) {
     linear_.set_debug_name("linear");
     linear16_.set_debug_name("linear16");
-    linear_half_.set_debug_name("linear_half");
-    linear16_half_.set_debug_name("linear16_half");
     linear_vec4_.set_debug_name("linear_vec4");
-    linear_vec4_half_.set_debug_name("linear_vec4_half");
-    linear_vec4_half_input_.set_debug_name("linear_vec4_half_input");
-    linear_vec4_half_output_gelu_.set_debug_name(
-        "linear_vec4_half_output_gelu");
     linear_vec4_residual_.set_debug_name("linear_vec4_residual");
     linear_vec8_.set_debug_name("linear_vec8");
-    linear_vec8_half_.set_debug_name("linear_vec8_half");
-    linear_vec8_half_input_.set_debug_name("linear_vec8_half_input");
-    linear_vec8_half_output_gelu_.set_debug_name(
-        "linear_vec8_half_output_gelu");
     linear_vec8_residual_.set_debug_name("linear_vec8_residual");
     linear_vec16_.set_debug_name("linear_vec16");
-    linear_vec16_half_.set_debug_name("linear_vec16_half");
-    linear_vec16_half_input_.set_debug_name("linear_vec16_half_input");
-    linear_vec16_half_output_gelu_.set_debug_name(
-        "linear_vec16_half_output_gelu");
     linear_vec16_residual_.set_debug_name("linear_vec16_residual");
-    if (context.supports_packed_int8_dot()) {
-        quantize_rows_int8_.set_debug_name("quantize_rows_int8");
-        linear_int8_tiled_.set_debug_name("linear_int8_tiled");
-    }
     gelu_.set_debug_name("gelu");
     layer_norm_.set_debug_name("layer_norm");
     add_scaled_.set_debug_name("add_scaled");
-    bmm_.set_debug_name("bmm");
-    bmm_score_half_.set_debug_name("bmm_score_half");
-    bmm_value_half_.set_debug_name("bmm_value_half");
-    softmax_lastdim_.set_debug_name("softmax_lastdim");
-    softmax_lastdim_half_.set_debug_name(
-        "softmax_lastdim_half");
     prepare_tokens_.set_debug_name("prepare_tokens");
     position_bicubic_.set_debug_name("position_bicubic");
     add_position_.set_debug_name("add_position");
@@ -372,18 +197,6 @@ VulkanOperators::VulkanOperators(VulkanContext& context)
     project_tokens_.set_debug_name("project_tokens");
     project_tokens_half_.set_debug_name(
         "project_tokens_half");
-    conv2d_.set_debug_name("conv2d");
-    conv2d_pointwise_gemm_.set_debug_name("conv2d_pointwise_gemm");
-    conv2d8_.set_debug_name("conv2d8");
-    conv2d_half_.set_debug_name("conv2d_half");
-    conv2d8_half_.set_debug_name("conv2d8_half");
-    conv2d_tiled_.set_debug_name("conv2d_tiled");
-    conv2d_tiled16x8_.set_debug_name("conv2d_tiled16x8");
-    conv2d_tiled_stride2_.set_debug_name("conv2d_tiled_stride2");
-    conv_transpose_nonoverlap_.set_debug_name(
-        "conv_transpose_nonoverlap");
-    conv_transpose_nonoverlap_half_.set_debug_name(
-        "conv_transpose_nonoverlap_half");
     bilinear_align_false_.set_debug_name(
         "bilinear_align_false");
     bilinear_align_false_image_.set_debug_name(
@@ -397,7 +210,7 @@ VulkanOperators::VulkanOperators(VulkanContext& context)
     relu_.set_debug_name("relu");
 }
 
-#include <inferbridge/vulkan/operators/vulkan_operators_linear_int8_variant_2.h>
+#include <inferbridge/vulkan/operators/vulkan_operators_linear_int8.h>
 
 void VulkanOperators::linear(
     VulkanBuffer& output,
@@ -426,6 +239,12 @@ void VulkanOperators::linear(
     require_bytes(bias, output_columns, "bias");
     require_bytes(
         output, std::uint64_t(rows) * output_columns, "output");
+    if (half_weight) {
+        linear_kernels_.multiply_half(
+            output, input, weight, bias, rows, input_columns, output_columns,
+            gelu);
+        return;
+    }
     struct Parameters {
         std::uint32_t rows;
         std::uint32_t input_columns;
@@ -434,13 +253,11 @@ void VulkanOperators::linear(
     VulkanPipeline& pipeline =
         vectorized
         ? (vector_tile == 16
-            ? (half_weight ? linear_vec16_half_ : linear_vec16_)
+            ? linear_vec16_
             : (vector_tile == 8
-                ? (half_weight ? linear_vec8_half_ : linear_vec8_)
-                : (half_weight ? linear_vec4_half_ : linear_vec4_)))
-        : (half_weight
-            ? (block16 ? linear16_half_ : linear_half_)
-            : (block16 ? linear16_ : linear_));
+                ? linear_vec8_
+                : linear_vec4_))
+        : (block16 ? linear16_ : linear_);
     context_.dispatch(
         pipeline,
         {&output, &input, &weight, &bias},
@@ -465,76 +282,6 @@ void VulkanOperators::linear(
             sizeof(gelu_parameters),
             divide_up(gelu_parameters.count, 256));
     }
-}
-
-void VulkanOperators::linear_half_output_gelu(
-    VulkanBuffer& half_output,
-    const VulkanBuffer& input,
-    const VulkanBuffer& half_weight,
-    const VulkanBuffer& bias,
-    std::uint32_t rows,
-    std::uint32_t input_columns,
-    std::uint32_t output_columns,
-    std::uint32_t vector_tile) {
-    if (rows == 0 || input_columns == 0 || output_columns == 0 ||
-        input_columns % 4 != 0 || output_columns % 4 != 0) {
-        throw std::invalid_argument("invalid packed-half output linear dimensions");
-    }
-    require_bytes(input, std::uint64_t(rows) * input_columns, "input");
-    require_half_elements(
-        half_weight, std::uint64_t(output_columns) * input_columns, "weight");
-    require_bytes(bias, output_columns, "bias");
-    require_half_elements(
-        half_output, std::uint64_t(rows) * output_columns, "output");
-    const std::uint32_t parameters[3] = {
-        rows, input_columns, output_columns};
-    context_.dispatch(
-        vector_tile == 16
-            ? linear_vec16_half_output_gelu_
-            : (vector_tile == 8
-                ? linear_vec8_half_output_gelu_
-                : linear_vec4_half_output_gelu_),
-        {&half_output, &input, &half_weight, &bias},
-        parameters, sizeof(parameters),
-        divide_up(output_columns, 64),
-        vector_tile == 16
-            ? divide_up(rows, 64)
-            : divide_up(divide_up(rows, 7), 8));
-}
-
-void VulkanOperators::linear_half_input(
-    VulkanBuffer& output,
-    const VulkanBuffer& half_input,
-    const VulkanBuffer& half_weight,
-    const VulkanBuffer& bias,
-    std::uint32_t rows,
-    std::uint32_t input_columns,
-    std::uint32_t output_columns,
-    std::uint32_t vector_tile) {
-    if (rows == 0 || input_columns == 0 || output_columns == 0 ||
-        input_columns % 4 != 0) {
-        throw std::invalid_argument("invalid packed-half input linear dimensions");
-    }
-    require_half_elements(
-        half_input, std::uint64_t(rows) * input_columns, "input");
-    require_half_elements(
-        half_weight, std::uint64_t(output_columns) * input_columns, "weight");
-    require_bytes(bias, output_columns, "bias");
-    require_bytes(output, std::uint64_t(rows) * output_columns, "output");
-    const std::uint32_t parameters[3] = {
-        rows, input_columns, output_columns};
-    context_.dispatch(
-        vector_tile == 16
-            ? linear_vec16_half_input_
-            : (vector_tile == 8
-                ? linear_vec8_half_input_
-                : linear_vec4_half_input_),
-        {&output, &half_input, &half_weight, &bias},
-        parameters, sizeof(parameters),
-        divide_up(output_columns, 64),
-        vector_tile == 16
-            ? divide_up(rows, 64)
-            : divide_up(divide_up(rows, 7), 8));
 }
 
 void VulkanOperators::linear_residual_wide(
@@ -591,215 +338,15 @@ void VulkanOperators::linear_residual_wide(
 
 #include <inferbridge/vulkan/operators/vulkan_operators_add_scaled.h>
 
-void VulkanOperators::attention_head64(
-    VulkanBuffer& output,
-    const VulkanBuffer& qkv,
-    std::uint32_t tokens,
-    std::uint32_t heads,
-    VulkanBuffer* score_scratch,
-    bool half_scores) {
-    if (tokens == 0 || heads == 0) {
-        throw std::invalid_argument("invalid attention dimensions");
-    }
-    const std::uint64_t elements =
-        std::uint64_t(tokens) * heads * 64;
-    require_bytes(output, elements, "attention output");
-    require_bytes(qkv, elements * 3, "QKV");
-    const std::uint64_t score_elements =
-        std::uint64_t(heads) * tokens * tokens;
-    const std::uint64_t score_bytes = half_scores
-        ? std::uint64_t(heads) * tokens *
-            ((std::uint64_t(tokens) + 1) / 2) *
-            sizeof(std::uint32_t)
-        : score_elements * sizeof(float);
-    VulkanBuffer owned_scores;
-    if (score_scratch == nullptr) {
-        owned_scores = context_.create_device_buffer(score_bytes);
-        score_scratch = &owned_scores;
-    } else if (score_scratch->size() < score_bytes) {
-        throw std::invalid_argument(
-            "attention score scratch Vulkan buffer is too small");
-    } else if (!half_scores) {
-        require_bytes(
-            *score_scratch, score_elements, "attention score scratch");
-    }
-    VulkanBuffer& scores = *score_scratch;
-    if (half_scores) {
-        struct HalfParameters {
-            std::uint32_t tokens;
-            std::uint32_t heads;
-        } parameters{tokens, heads};
-        context_.dispatch(
-            bmm_score_half_,
-            {&scores, &qkv},
-            &parameters,
-            sizeof(parameters),
-            divide_up(divide_up(tokens, 4), 8),
-            divide_up(divide_up(tokens, 8), 8),
-            heads);
-        struct SoftmaxParameters {
-            std::uint32_t rows;
-            std::uint32_t columns;
-        } softmax_parameters{heads * tokens, tokens};
-        context_.dispatch(
-            softmax_lastdim_half_,
-            {&scores},
-            &softmax_parameters,
-            sizeof(softmax_parameters),
-            softmax_parameters.rows);
-        context_.dispatch(
-            bmm_value_half_,
-            {&output, &scores, &qkv},
-            &parameters,
-            sizeof(parameters),
-            divide_up(divide_up(64, 4), 8),
-            divide_up(divide_up(tokens, 8), 8),
-            heads);
-        return;
-    }
-    struct BmmParameters {
-        std::uint32_t rows;
-        std::uint32_t columns;
-        std::uint32_t inner;
-        std::uint32_t batches;
-        std::uint32_t weight_transposed;
-        std::uint32_t output_token_major;
-        std::uint32_t qkv_embedding;
-        std::uint32_t input_qkv_query;
-        std::uint32_t weight_qkv_kind;
-    } score_parameters{
-        tokens, tokens, 64, heads, 0, 0, heads * 64, 1, 1};
-    context_.dispatch(
-        bmm_,
-        {&scores, &qkv, &qkv},
-        &score_parameters,
-        sizeof(score_parameters),
-        divide_up(divide_up(tokens, 4), 8),
-        divide_up(divide_up(tokens, 8), 8),
-        heads);
-    struct SoftmaxParameters {
-        std::uint32_t rows;
-        std::uint32_t columns;
-    } softmax_parameters{heads * tokens, tokens};
-    context_.dispatch(
-        softmax_lastdim_,
-        {&scores, &scores},
-        &softmax_parameters,
-        sizeof(softmax_parameters),
-        softmax_parameters.rows);
-    BmmParameters value_parameters{
-        tokens, 64, tokens, heads, 0, 1, heads * 64, 0, 2};
-    context_.dispatch(
-        bmm_,
-        {&output, &scores, &qkv},
-        &value_parameters,
-        sizeof(value_parameters),
-        divide_up(divide_up(64, 4), 8),
-        divide_up(divide_up(tokens, 8), 8),
-        heads);
-}
+#include <inferbridge/vulkan/operators/vulkan_operators_attention_head64.h>
 
-#include <inferbridge/vulkan/operators/vulkan_operators_prepare_tokens_variant_2.h>
+#include <inferbridge/vulkan/operators/vulkan_operators_prepare_tokens.h>
 
 #include <inferbridge/vulkan/operators/vulkan_operators_project_tokens_variant_3.h>
 
-void VulkanOperators::conv2d(
-    VulkanBuffer& output,
-    const VulkanBuffer& input,
-    const VulkanBuffer& weight,
-    const VulkanBuffer& bias,
-    std::uint32_t input_width,
-    std::uint32_t input_height,
-    std::uint32_t input_channels,
-    std::uint32_t output_channels,
-    std::uint32_t kernel,
-    std::uint32_t stride,
-    std::uint32_t padding,
-    bool has_bias,
-    bool block8,
-    bool half_weight,
-    std::uint32_t tiled_variant,
-    bool stride2_tiled) {
-    if (input_width == 0 || input_height == 0 || input_channels == 0 ||
-        output_channels == 0 || kernel == 0 || stride == 0 ||
-        input_width + 2 * padding < kernel ||
-        input_height + 2 * padding < kernel) {
-        throw std::invalid_argument("invalid convolution dimensions");
-    }
-    const std::uint32_t output_width =
-        (input_width + 2 * padding - kernel) / stride + 1;
-    const std::uint32_t output_height =
-        (input_height + 2 * padding - kernel) / stride + 1;
-    require_bytes(
-        input,
-        std::uint64_t(input_width) * input_height * input_channels,
-        "convolution input");
-    const std::uint64_t weight_elements =
-        std::uint64_t(output_channels) * input_channels * kernel * kernel;
-    if (half_weight) {
-        require_half_elements(
-            weight, weight_elements, "convolution weight");
-    } else {
-        require_bytes(weight, weight_elements, "convolution weight");
-    }
-    require_bytes(bias, has_bias ? output_channels : 1, "convolution bias");
-    require_bytes(
-        output,
-        std::uint64_t(output_width) * output_height * output_channels,
-        "convolution output");
-    struct Parameters {
-        std::uint32_t input_width;
-        std::uint32_t input_height;
-        std::uint32_t input_channels;
-        std::uint32_t output_width;
-        std::uint32_t output_height;
-        std::uint32_t output_channels;
-        std::uint32_t kernel;
-        std::uint32_t stride;
-        std::int32_t padding;
-        std::uint32_t has_bias;
-    } parameters{
-        input_width, input_height, input_channels,
-        output_width, output_height, output_channels,
-        kernel, stride, static_cast<std::int32_t>(padding),
-        has_bias ? 1u : 0u,
-    };
-    const bool use_tiled =
-        tiled_variant != 0 && !half_weight && !block8 && kernel == 3 &&
-        stride == 1 && padding == 1 &&
-        output_width == input_width && output_height == input_height;
-    const bool use_wide_tiled = use_tiled && tiled_variant == 2;
-    const bool use_stride2_tiled =
-        stride2_tiled && !half_weight && !block8 && kernel == 3 &&
-        stride == 2 && padding == 1;
-    const bool pointwise =
-        !half_weight && kernel == 1 && stride == 1 && padding == 0 &&
-        output_width == input_width && output_height == input_height;
-    context_.dispatch(
-        use_stride2_tiled
-            ? conv2d_tiled_stride2_
-            : (pointwise
-            ? conv2d_pointwise_gemm_
-            : (use_tiled
-            ? (use_wide_tiled ? conv2d_tiled16x8_ : conv2d_tiled_)
-            : (half_weight
-            ? (block8 ? conv2d8_half_ : conv2d_half_)
-            : (block8 ? conv2d8_ : conv2d_)))),
-        {&output, &input, &weight, &bias},
-        &parameters,
-        sizeof(parameters),
-        pointwise && !use_stride2_tiled
-            ? divide_up(output_width * output_height, 32)
-            : divide_up(output_width, use_wide_tiled ? 16 : 8),
-        pointwise && !use_stride2_tiled
-            ? divide_up(output_channels, 32)
-            : divide_up(output_height, 8),
-        pointwise && !use_stride2_tiled ? 1
-            : divide_up(output_channels,
-                (block8 || use_wide_tiled) ? 8 : 4));
-}
+#include <inferbridge/vulkan/operators/vulkan_operators_conv2d.h>
 
-#include <inferbridge/vulkan/operators/vulkan_operators_conv_transpose_nonoverlap_variant_3.h>
+#include <inferbridge/vulkan/operators/vulkan_operators_conv_transpose_nonoverlap.h>
 
 #include <inferbridge/vulkan/operators/vulkan_operators_bilinear_align_true_variant_2.h>
 
